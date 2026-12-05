@@ -17,7 +17,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from schema.event_schema import CorrelationInfo, ProvenanceInfo, SecurityEvent
+from schema.event_schema import CorrelationInfo, ProvenanceInfo, SchemaValidationError, SecurityEvent
 
 PCAP_MAGIC_LE = 0xA1B2C3D4
 PCAP_MAGIC_BE = 0xD4C3B2A1
@@ -152,6 +152,64 @@ def parse_pcap_bytes(
     return events
 
 
+def _eve_record_to_event(rec: Dict[str, Any], asset_id: str) -> SecurityEvent:
+    """Convert one EVE record to a SecurityEvent; raises on bad field types."""
+    eve_type = str(rec.get("event_type") or "flow").lower()
+    ts = str(rec.get("timestamp") or "2026-11-23T00:00:00+00:00")
+    # Normalize Suricata "+0000" offset to "+00:00" for Python fromisoformat compatibility
+    if len(ts) > 5 and (ts[-5] in ("+", "-")) and ts[-3] != ":":
+        ts = ts[:-2] + ":" + ts[-2:]
+
+    src_ip = str(rec.get("src_ip") or "")
+    dst_ip = str(rec.get("dest_ip") or "")
+    src_port = int(rec.get("src_port") or 0)
+    dst_port = int(rec.get("dest_port") or 0)
+    proto = str(rec.get("proto") or "unknown").lower()
+
+    category = "detection_alert" if eve_type == "alert" else "network"
+    severity = "info"
+    confidence = 0.8
+    payload: Dict[str, Any] = {
+        "eve_type": eve_type,
+        "src_ip": src_ip,
+        "src_port": src_port,
+        "dst_ip": dst_ip,
+        "dst_port": dst_port,
+        "proto": proto,
+    }
+
+    if eve_type == "alert" and isinstance(rec.get("alert"), dict):
+        alert = rec["alert"]
+        sev_num = int(alert.get("severity") or 3)
+        severity = "high" if sev_num == 1 else ("medium" if sev_num == 2 else "low")
+        payload["signature"] = alert.get("signature", "Suricata Alert")
+        payload["signature_id"] = alert.get("signature_id")
+        payload["category"] = alert.get("category")
+    elif eve_type == "dns" and isinstance(rec.get("dns"), dict):
+        qname = str(rec["dns"].get("rrname") or "")
+        payload["dns_query"] = qname
+        susp, reason = is_suspicious_dns_domain(qname)
+        if susp:
+            severity = "medium"
+            payload["dns_suspicious_reason"] = reason
+    elif dst_port in SUSPICIOUS_PORTS:
+        severity = "medium"
+        payload["suspicious_port"] = True
+
+    return (
+        SecurityEvent(
+            timestamp=ts,
+            asset_id=asset_id,
+            event_category=category,
+            event_action=f"suricata_{eve_type}",
+            severity=severity,
+            confidence=confidence,
+            provenance=ProvenanceInfo(source_component="suricata_eve_ingest", is_synthetic=False),
+            payload=payload,
+        )
+    )
+
+
 def ingest_suricata_eve(
     eve_path: str,
     asset_id: str = "suricata-sensor",
@@ -164,7 +222,7 @@ def ingest_suricata_eve(
     events: List[SecurityEvent] = []
     malformed = 0
 
-    with open(eve_path, "r", encoding="utf-8") as f:
+    with open(eve_path, "r", encoding="utf-8", errors="replace") as f:
         for idx, line in enumerate(f):
             if idx >= max_lines:
                 break
@@ -180,60 +238,10 @@ def ingest_suricata_eve(
                 malformed += 1
                 continue
 
-            eve_type = str(rec.get("event_type") or "flow").lower()
-            ts = str(rec.get("timestamp") or "2026-11-23T00:00:00+00:00")
-            # Normalize Suricata "+0000" offset to "+00:00" for Python fromisoformat compatibility
-            if len(ts) > 5 and (ts[-5] in ("+", "-")) and ts[-3] != ":":
-                ts = ts[:-2] + ":" + ts[-2:]
-
-            src_ip = str(rec.get("src_ip") or "")
-            dst_ip = str(rec.get("dest_ip") or "")
-            src_port = int(rec.get("src_port") or 0)
-            dst_port = int(rec.get("dest_port") or 0)
-            proto = str(rec.get("proto") or "unknown").lower()
-
-            category = "detection_alert" if eve_type == "alert" else "network"
-            severity = "info"
-            confidence = 0.8
-            payload: Dict[str, Any] = {
-                "eve_type": eve_type,
-                "src_ip": src_ip,
-                "src_port": src_port,
-                "dst_ip": dst_ip,
-                "dst_port": dst_port,
-                "proto": proto,
-            }
-
-            if eve_type == "alert" and isinstance(rec.get("alert"), dict):
-                alert = rec["alert"]
-                sev_num = int(alert.get("severity") or 3)
-                severity = "high" if sev_num == 1 else ("medium" if sev_num == 2 else "low")
-                payload["signature"] = alert.get("signature", "Suricata Alert")
-                payload["signature_id"] = alert.get("signature_id")
-                payload["category"] = alert.get("category")
-            elif eve_type == "dns" and isinstance(rec.get("dns"), dict):
-                qname = str(rec["dns"].get("rrname") or "")
-                payload["dns_query"] = qname
-                susp, reason = is_suspicious_dns_domain(qname)
-                if susp:
-                    severity = "medium"
-                    payload["dns_suspicious_reason"] = reason
-            elif dst_port in SUSPICIOUS_PORTS:
-                severity = "medium"
-                payload["suspicious_port"] = True
-
-            events.append(
-                SecurityEvent(
-                    timestamp=ts,
-                    asset_id=asset_id,
-                    event_category=category,
-                    event_action=f"suricata_{eve_type}",
-                    severity=severity,
-                    confidence=confidence,
-                    provenance=ProvenanceInfo(source_component="suricata_eve_ingest", is_synthetic=False),
-                    payload=payload,
-                )
-            )
+            try:
+                events.append(_eve_record_to_event(rec, asset_id))
+            except (ValueError, TypeError, OverflowError, SchemaValidationError):
+                malformed += 1  # bad field types/timestamp: count, never abort the batch
 
     return events, malformed
 
