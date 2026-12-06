@@ -88,6 +88,39 @@ class TestNetworkDetector(unittest.TestCase):
             self.assertEqual(len(timeline), 2)
             self.assertEqual(timeline[1]["process"], "nc")
 
+    def _write_eve(self, tmp, raw: bytes) -> str:
+        path = os.path.join(tmp, "eve.json")
+        with open(path, "wb") as f:
+            f.write(raw)
+        return path
+
+    def test_eve_bad_records_counted_not_fatal(self):
+        good = json.dumps({"timestamp": "2026-11-23T12:00:01.000000+0000", "event_type": "flow",
+                           "src_ip": "10.0.0.5", "src_port": 1, "dest_ip": "10.0.0.6", "dest_port": 2})
+        bad = [
+            '{"event_type":"flow","src_port":"abc"}',
+            '{"event_type":"flow","dest_port":[1]}',
+            '{"event_type":"alert","alert":{"severity":"high"}}',
+            '{"timestamp":"not-a-time","event_type":"flow"}',
+            '[1,2,3]',
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = ("\n".join([bad[0], good, *bad[1:], good]) + "\n").encode()
+            events, malformed = ingest_suricata_eve(self._write_eve(tmp, raw))
+        self.assertEqual(len(events), 2)
+        self.assertEqual(malformed, len(bad))
+
+    def test_eve_invalid_utf8_does_not_abort(self):
+        good = b'{"event_type":"flow","src_ip":"10.0.0.5"}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            events, malformed = ingest_suricata_eve(self._write_eve(tmp, b"\xff\xfe{}\n" + good))
+        self.assertEqual(len(events), 1)
+        self.assertEqual(malformed, 1)
+
+    def test_eve_missing_file_rejected(self):
+        with self.assertRaises(NetworkIngestionError):
+            ingest_suricata_eve("/nonexistent/eve.json")
+
     def test_dns_entropy_heuristic(self):
         susp, _ = is_suspicious_dns_domain("a8f3k9m2q7x1z5c4v6b8n0p2r.evil.example")
         self.assertTrue(susp)
