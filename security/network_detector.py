@@ -65,6 +65,17 @@ def is_suspicious_dns_domain(domain: str) -> Tuple[bool, Optional[str]]:
     return False, None
 
 
+def parse_pcap_bytes_with_stats(
+    data: bytes,
+    asset_id: str = "network-sensor",
+    max_packets: int = 10_000,
+    max_bytes: int = 25 * 1024 * 1024,
+) -> Tuple[List[SecurityEvent], Dict[str, Any]]:
+    """Parse libpcap bytes and explicitly report truncation or trailing partial headers."""
+    res = _parse_pcap_bytes_inner(data, asset_id=asset_id, max_packets=max_packets, max_bytes=max_bytes)
+    return res["events"], res["stats"]
+
+
 def parse_pcap_bytes(
     data: bytes,
     asset_id: str = "network-sensor",
@@ -72,6 +83,15 @@ def parse_pcap_bytes(
     max_bytes: int = 25 * 1024 * 1024,
 ) -> List[SecurityEvent]:
     """Safely parse a raw libpcap byte stream into bounded v2.0.0 SecurityEvents."""
+    return _parse_pcap_bytes_inner(data, asset_id=asset_id, max_packets=max_packets, max_bytes=max_bytes)["events"]
+
+
+def _parse_pcap_bytes_inner(
+    data: bytes,
+    asset_id: str = "network-sensor",
+    max_packets: int = 10_000,
+    max_bytes: int = 25 * 1024 * 1024,
+) -> Dict[str, Any]:
     if len(data) > max_bytes:
         raise NetworkIngestionError(f"PCAP exceeds max_bytes ({len(data)} > {max_bytes})")
     if len(data) < 24:
@@ -149,7 +169,18 @@ def parse_pcap_bytes(
                 },
             )
         )
-    return events
+    trailing_bytes = len(data) - offset
+    partial_trailing_header = 0 < trailing_bytes < 16
+    truncated_by_limit = pkt_count >= max_packets and offset + 16 <= len(data)
+    return {
+        "events": events,
+        "stats": {
+            "packets_parsed": pkt_count,
+            "truncated": truncated_by_limit,
+            "partial_trailing_header": partial_trailing_header,
+            "trailing_bytes": trailing_bytes if partial_trailing_header else 0,
+        },
+    }
 
 
 def _eve_record_to_event(rec: Dict[str, Any], asset_id: str) -> SecurityEvent:
@@ -210,22 +241,30 @@ def _eve_record_to_event(rec: Dict[str, Any], asset_id: str) -> SecurityEvent:
     )
 
 
-def ingest_suricata_eve(
+def ingest_suricata_eve_with_stats(
     eve_path: str,
     asset_id: str = "suricata-sensor",
     max_lines: int = 50_000,
-) -> Tuple[List[SecurityEvent], int]:
-    """Ingest Suricata EVE JSONL safely with bounded lines. Returns (events, malformed_count)."""
+    max_line_bytes: int = 1_048_576,
+) -> Tuple[List[SecurityEvent], Dict[str, Any]]:
+    """Ingest Suricata EVE JSONL with explicit truncation, malformed, and oversized-line counts."""
     if not os.path.isfile(eve_path):
         raise NetworkIngestionError(f"EVE JSON file not found: {eve_path}")
 
     events: List[SecurityEvent] = []
     malformed = 0
+    oversized = 0
+    truncated = False
 
     with open(eve_path, "r", encoding="utf-8", errors="replace") as f:
         for idx, line in enumerate(f):
             if idx >= max_lines:
+                truncated = True
                 break
+            if len(line.encode("utf-8", errors="replace")) > max_line_bytes:
+                oversized += 1
+                malformed += 1
+                continue
             raw = line.strip()
             if not raw:
                 continue
@@ -243,7 +282,27 @@ def ingest_suricata_eve(
             except (ValueError, TypeError, OverflowError, SchemaValidationError):
                 malformed += 1  # bad field types/timestamp: count, never abort the batch
 
-    return events, malformed
+    return events, {
+        "malformed_count": malformed,
+        "oversized_lines": oversized,
+        "truncated": truncated,
+    }
+
+
+def ingest_suricata_eve(
+    eve_path: str,
+    asset_id: str = "suricata-sensor",
+    max_lines: int = 50_000,
+    max_line_bytes: int = 1_048_576,
+) -> Tuple[List[SecurityEvent], int]:
+    """Ingest Suricata EVE JSONL safely with bounded lines. Returns (events, malformed_count)."""
+    events, stats = ingest_suricata_eve_with_stats(
+        eve_path,
+        asset_id=asset_id,
+        max_lines=max_lines,
+        max_line_bytes=max_line_bytes,
+    )
+    return events, int(stats["malformed_count"])
 
 
 def correlate_network_to_processes(
